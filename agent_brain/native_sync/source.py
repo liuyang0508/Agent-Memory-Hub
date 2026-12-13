@@ -14,7 +14,7 @@ from .codex_store import is_store as is_codex_store, withheld as codex_withheld
 from .projection import strip_managed
 from .common import legacy_memory_command, wire_product
 from .facets import source_meta
-from .transcript import JsonlPrefix, compact, reference
+from .transcript import JsonlPrefix, check_size, compact, reference
 
 SECRET_NAMES = {
     "auth.json",
@@ -332,6 +332,8 @@ def read_document(
     if kind == "transcript":
         text = (previous or "") + redact(text)
     raw = base64.b64decode(text) if encoding == "base64" else text.encode()
+    if kind == "transcript":
+        check_size(len(raw))
     return text, encoding, hashlib.sha256(raw).hexdigest()
 
 

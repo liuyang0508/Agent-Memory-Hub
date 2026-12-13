@@ -14,7 +14,7 @@ from pathlib import Path
 from .common import atomic_json, digest, tokens
 from .storage import database, CLIENT_SCHEMA
 from .delivery import queue_keys, page_rows, upload as deliver_part
-from .transcript import JsonlPrefix, stamp as transcript_stamp
+from .transcript import JsonlPrefix, ProjectionTooLarge, stamp as transcript_stamp
 from .transport import Transport, validate_url
 from .contracts import SyncTransport
 from .source_policy import (
@@ -67,6 +67,7 @@ class NativeClient:
         self._background = False
         self.settling = 0
         self._last_capture: dict[str, float] = {}
+        self._oversized: dict[Path, str] = {}
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         config_path = self.root / "config.json"
         self.config = json.loads(config_path.read_text()) if config_path.exists() else {}
@@ -465,6 +466,24 @@ class NativeClient:
                     ("", sid, rel),
                 )
 
+    def _read_candidate(
+        self, path: Path, kind: str, prefix: JsonlPrefix | None = None
+    ) -> tuple[str, str, str] | None:
+        if kind != "transcript":
+            return read_document(path, kind)
+        # Do not re-read the first 64 MiB on every worker tick. Reconsider
+        # the file when its identity or version changes, including truncation.
+        current = transcript_stamp(path.stat())
+        if self._oversized.get(path) == current:
+            raise ProjectionTooLarge("transcript text exceeds 64MiB limit: " + path.name)
+        self._oversized.pop(path, None)
+        try:
+            return read_document(path, kind, prefix=prefix) if prefix else read_document(path, kind)
+        except ProjectionTooLarge as exc:
+            if current == transcript_stamp(path.stat()):
+                self._oversized[path] = current
+            raise ProjectionTooLarge(f"{exc}: {path.name}") from exc
+
     def refresh_excluded_history(self) -> None:
         """Remember all observed excluded versions before scanning possible renamed/copied files.
 
@@ -505,7 +524,7 @@ class NativeClient:
                 if previous and previous["value"] == stamp:
                     continue
                 try:
-                    document = read_document(p, source["kind"])
+                    document = self._read_candidate(p, source["kind"])
                 except (OSError, ValueError, UnicodeError):
                     continue
                 if document:
@@ -583,7 +602,7 @@ class NativeClient:
                             )
                     if not previous_stamp or previous_stamp["value"] != history_stamp:
                         try:
-                            excluded = read_document(p, source["kind"])
+                            excluded = self._read_candidate(p, source["kind"])
                         except (OSError, ValueError, UnicodeError):
                             excluded = None
                         if excluded:
@@ -642,11 +661,7 @@ class NativeClient:
                 ):
                     prefix = JsonlPrefix(self.path, row["asset"], row["hash"], current_stat.st_size)
                 try:
-                    doc = (
-                        read_document(p, source["kind"], prefix=prefix)
-                        if prefix
-                        else read_document(p, source["kind"])
-                    )
+                    doc = self._read_candidate(p, source["kind"], prefix)
                 except (ValueError, OSError, UnicodeError) as exc:
                     errors.append(str(exc))
                     continue

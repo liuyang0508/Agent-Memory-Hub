@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Selected transcripts now keep text and replace recognized inline images with
   SHA-256 markers before indexing or upload. Original files are unchanged.
-  Large transcripts are read in blocks, with verified JSONL prefix reuse on append.
+  Images can span input blocks. The 64 MiB limit applies to the resulting text.
+  Oversized projections keep the last synced version until the file changes.
+  JSONL appends can reuse a verified prefix.
 - The sync worker reads bounded outbox pages and coalesces changes to busy
   large sessions. On macOS the default profile reduces background work on
   battery or when connected to an adapter reporting at most 20 W.

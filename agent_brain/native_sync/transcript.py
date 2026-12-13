@@ -17,6 +17,18 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 
+MAX_TEXT_BYTES = 64 * 1024 * 1024
+
+
+class ProjectionTooLarge(ValueError):
+    """A complete projection cannot fit. Never publish a partial document."""
+
+
+def check_size(size: int) -> None:
+    if size > MAX_TEXT_BYTES:
+        raise ProjectionTooLarge("transcript text exceeds 64MiB limit")
+
+
 class _Digest(Protocol):
     def update(self, data: bytes, /) -> None: ...
     def hexdigest(self) -> str: ...
@@ -50,9 +62,14 @@ def _mask_tail(match: re.Match[bytes]) -> bytes:
     return match[1] + b"[image:sha256:" + proof + b"]" + raw[len(tail) :]
 
 
-def compact(stream: BinaryIO, rawhash: _Digest | None = None) -> bytes:
+def compact(stream: BinaryIO, rawhash: _Digest | None = None, *, prior_bytes: int = 0) -> bytes:
     """Stream large input in bounded blocks, keeping only the text projection."""
     result = io.BytesIO()
+
+    def emit(chunk: bytes) -> None:
+        check_size(prior_bytes + result.tell() + len(chunk))
+        result.write(chunk)
+
     prefix = b""
     image = None
     while True:
@@ -71,7 +88,7 @@ def compact(stream: BinaryIO, rawhash: _Digest | None = None) -> bytes:
                 start = pos
                 if block and not boundary:
                     break
-                result.write(b"[image:sha256:" + image.hexdigest().encode("ascii") + b"]")
+                emit(b"[image:sha256:" + image.hexdigest().encode("ascii") + b"]")
                 image = None
             found = _PREFIX.search(data, start)
             if not found:
@@ -79,15 +96,18 @@ def compact(stream: BinaryIO, rawhash: _Digest | None = None) -> bytes:
                 # Retain the quote too if a raw signature straddles the boundary.
                 if end > start and end < len(data) and data[end - 1] in (34, 39):
                     end -= 1
-                result.write(data[start:end])
+                emit(data[start:end])
                 start = end
                 break
-            result.write(data[start : found.start()])
+            emit(data[start : found.start()])
             start = found.end()
             image = hashlib.sha256()
         if not block:
             text = result.getvalue()
-            return _CUT.sub(_mask_tail, text) if b" chars truncated" in text else text
+            if b" chars truncated" in text:
+                text = _CUT.sub(_mask_tail, text)
+                check_size(prior_bytes + len(text))
+            return text
         prefix = data[start:]
 
 
@@ -128,9 +148,12 @@ class JsonlPrefix:
         self.size = size
         self.proof: str | None = None
         self.reused = False
+        self.prior_bytes = 0
 
     def _projection(self, db: sqlite3.Connection) -> str | None:
         data = io.StringIO()
+        hasher = hashlib.sha256()
+        size = 0
         parts = 0
         total = 0
         for row in db.execute(
@@ -143,6 +166,11 @@ class JsonlPrefix:
                 or part.get("document_hash") != self.prior_hash
             ):
                 return None
+            encoded = part["body"].encode()
+            size += len(encoded)
+            if size > MAX_TEXT_BYTES:
+                return None  # Retry from source instead of trusting oversized cache data.
+            hasher.update(encoded)
             data.write(part["body"])
             parts += 1
             total = part["part_count"]
@@ -151,8 +179,9 @@ class JsonlPrefix:
         text = data.getvalue()
         if not parts or parts != total or "[已隐去:私钥]" in text or not text.endswith("}\n"):
             return None
-        if hashlib.sha256(text.encode()).hexdigest() != self.prior_hash:
+        if hasher.hexdigest() != self.prior_hash:
             return None
+        self.prior_bytes = size
         return text
 
     def _prior(self, stream: io.BufferedReader, rawhash: _Digest) -> str | None:
@@ -180,13 +209,14 @@ class JsonlPrefix:
     def read(self, stream: io.BufferedReader) -> tuple[str | None, bytes]:
         # A hash protects against same-inode rewrites; file size is never proof.
         rawhash = hashlib.sha256()
+        self.prior_bytes = 0
         prefix = self._prior(stream, rawhash)
         if prefix is None:
             stream.seek(0)
             rawhash = hashlib.sha256()
         else:
             self.reused = True
-        suffix = compact(stream, rawhash)
+        suffix = compact(stream, rawhash, prior_bytes=self.prior_bytes)
         if suffix.endswith(b"}\n"):
             self.proof = rawhash.hexdigest()
         return prefix, suffix

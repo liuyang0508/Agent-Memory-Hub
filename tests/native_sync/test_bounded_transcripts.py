@@ -419,3 +419,57 @@ def test_lagging_cursor_does_not_repeat_an_acknowledged_withdrawal(tmp_path):
     with database(c.path) as db:
         db.execute("UPDATE meta SET value='0' WHERE key='cursor'")
     assert c.sync()["pending"] == 0
+
+
+def test_text_cap_stops_reading_before_eof_and_does_not_truncate(tmp_path, monkeypatch):
+    from io import BytesIO
+    from agent_brain.native_sync import transcript
+
+    monkeypatch.setattr(transcript, "MAX_TEXT_BYTES", 256 * 1024, raising=False)
+    assert len(transcript.compact(BytesIO(b"x" * 262144))) == 262144
+    stream = BytesIO(b"x" * 1048576)
+    with pytest.raises(ValueError, match="64MiB"):
+        transcript.compact(stream)
+    assert stream.tell() <= 3 * 131072
+    f = tmp_path / "text.jsonl"
+    f.write_text("汉" * 90000)
+    with pytest.raises(ValueError, match="64MiB"):
+        read_document(f, "transcript")
+
+
+def test_append_limit_includes_cached_text_and_recovers_after_edit(tmp_path, monkeypatch):
+    from agent_brain.native_sync import transcript
+    from agent_brain.native_sync.hub import Hub
+    from test_client import client
+
+    c = client(tmp_path, Hub(tmp_path / "hub.sqlite"), "writer")
+    root = tmp_path / "sessions"
+    root.mkdir()
+    c.register(root, "codex-cli", "", "transcript")
+    p = root / "active.jsonl"
+    p.write_text('{"data":"data:image/png;base64,' + "A" * 1200000 + '"}\n')
+    assert not c.sync()["errors"]
+    with p.open("a") as f:
+        f.write('{"text":"' + "x" * 100 + '"}\n')
+    assert not c.sync()["errors"]
+    with database(c.path) as db:
+        assert db.execute("select 1 from transcript_prefix").fetchone()
+    monkeypatch.setattr(transcript, "MAX_TEXT_BYTES", 300, raising=False)
+    with p.open("a") as f:
+        f.write('{"text":"' + "y" * 110 + '"}\n')
+    calls = []
+    real = transcript.compact
+
+    def observe(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(transcript, "compact", observe)
+    for _ in range(2):
+        result = c.sync()
+        assert result["pushed"] == result["pending"] == 0
+        assert any("64MiB" in err for err in result["errors"])
+    assert len(calls) == 1
+    p.write_text('{"text":"small again"}\n')
+    result = c.sync()
+    assert not result["errors"] and result["pushed"] == 1
