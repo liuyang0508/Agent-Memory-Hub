@@ -619,9 +619,7 @@ class Hub:
             if lease
             else None
         )
-        row = db.execute(
-            "SELECT * FROM dream_requests WHERE tenant=?", (self.tenant,)
-        ).fetchone()
+        row = db.execute("SELECT * FROM dream_requests WHERE tenant=?", (self.tenant,)).fetchone()
         request = None
         if row:
             request = {
@@ -1086,6 +1084,41 @@ class Hub:
         """Disable future device requests; previously delivered knowledge cannot be remotely erased."""
         with database(self.path) as db:
             db.execute("UPDATE devices SET revoked=1 WHERE id=?", (device_id,))
+
+    def reuse_transcript(self, token: str, value: dict[str, Any]) -> dict[str, Any]:
+        """Never accept content from another owner, asset, or version.
+
+        A race with a normal update is checked again by put's compare-and-swap.
+        A lost ACK replays idempotently using the normal content hash.
+        """
+        from .models import TranscriptReference
+        from .transcript import reference
+
+        request = TranscriptReference.model_validate(value)
+        item = request.model_dump(exclude={"reuse"})
+        with database(self.path) as db:
+            who = self._identity(db, token)
+            row = db.execute(
+                "SELECT payload FROM assets WHERE tenant=? AND owner_device=? AND id=?",
+                (who["tenant"], who["device_id"], request.asset_id),
+            ).fetchone()
+        if not row:
+            raise ValueError("transcript part unavailable")
+        old = json.loads(row["payload"])
+        if (
+            old.get("deleted")
+            or old.get("kind") != "transcript"
+            or not request.document_id
+            or request.base_revision < 1
+            or any(
+                old.get(k) != item[k]
+                for k in ("source_store", "document_id", "part_index", "path", "encoding")
+            )
+            or reference(old)["_reuse"] != request.reuse
+        ):
+            raise ValueError("transcript part unavailable")
+        item.update(body=old["body"], index_text=old.get("index_text"))
+        return {"revision": self.put(token, item)["revision"]}
 
     def put(self, token: str, value: dict[str, Any]) -> dict[str, Any]:
         """Commit one source-owned revision or return an already-committed replay.

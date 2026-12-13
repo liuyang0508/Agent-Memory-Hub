@@ -625,6 +625,8 @@ def export_cowork_plugin(
         "projection.py",
         "profiles.py",
         "source.py",
+        "transcript.py",
+        "delivery.py",
         "source_policy.py",
         "codex_store.py",
         "materialize.py",
