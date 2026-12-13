@@ -11,7 +11,7 @@ from agent_brain.native_sync.common import atomic_json
 from agent_brain.native_sync.hub import Hub
 from agent_brain.native_sync.org_tools import OrganizationTools
 from agent_brain.native_sync.storage import database
-from agent_brain.native_sync.transport import Transport
+from agent_brain.native_sync.transport import Transport, WarmTransport
 from test_client import client
 
 
@@ -143,12 +143,17 @@ def test_conflicts_count_toward_batch_and_transport_failure_still_propagates(tmp
     assert c.sync()["pushed"] == 3 and c.pending_count() == 0
 
 
+@pytest.mark.parametrize("use_proxy", [False, True], ids=["direct", "proxy"])
 def test_background_timeout_accepts_slow_response_without_changing_mcp_defaults(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, use_proxy
 ):
+    # A developer's system proxy must not select a different test path from CI.
+    proxies = {"https": "http://proxy.invalid:3128"} if use_proxy else {}
+    monkeypatch.setattr("urllib.request.getproxies", lambda: proxies)
     c, _ = persisted_client(tmp_path)
     settings = worker.sync_settings(c.config)
     background = worker.background_client(c.root, c.config, settings)
+    assert isinstance(background.transport, WarmTransport) is (not use_proxy)
     assert background.transport.timeout == 30
     assert OrganizationTools(c.root)._connect()[0].timeout == 10
     assert Transport(c.config["hub"]).timeout == 10
@@ -158,6 +163,11 @@ def test_background_timeout_accepts_slow_response_without_changing_mcp_defaults(
     class SlowResponse:
         headers = {}
         consumed = False
+        status = 200
+        will_close = False
+
+        def getheader(self, name, default):
+            return self.headers.get(name, default)
 
         def __enter__(self):
             return self
@@ -178,7 +188,20 @@ def test_background_timeout_accepts_slow_response_without_changing_mcp_defaults(
         observed_timeouts.append(timeout)
         return SlowResponse()
 
-    monkeypatch.setattr(background.transport.opener, "open", slow_open)
+    if use_proxy:
+        monkeypatch.setattr(background.transport.opener, "open", slow_open)
+    else:
+        # Keep WarmTransport's deadline checks and mock only the connection.
+        class SlowConnection:
+            sock = None
+
+            def request(self, method, path, **kwargs):
+                observed_timeouts.append(self.timeout)
+
+            def getresponse(self):
+                return SlowResponse()
+
+        monkeypatch.setattr(background.transport, "_connection", SlowConnection)
     assert background.transport.me() == {"ok": True}
     regular = Transport(c.config["hub"])
     monkeypatch.setattr(regular.opener, "open", slow_open)
