@@ -6,11 +6,15 @@ from typing import Any, Callable
 
 import json
 import math
+import os
+import sqlite3
 import time
 import uuid
 from pathlib import Path
 from .common import atomic_json, digest, tokens
 from .storage import database, CLIENT_SCHEMA
+from .delivery import queue_keys, page_rows, upload as deliver_part
+from .transcript import JsonlPrefix, ProjectionTooLarge, stamp as transcript_stamp
 from .transport import Transport, validate_url
 from .contracts import SyncTransport
 from .source_policy import (
@@ -33,6 +37,18 @@ from .source import (
 # Consecutive unavailable report uploads that end one sync pass.
 REPORT_FAILURE_LIMIT = 3
 
+_UPSERT_IDENTITY = (
+    "INSERT INTO file_identity VALUES(?,?,?,?) ON CONFLICT(source,path) DO UPDATE "
+    "SET device=excluded.device,inode=excluded.inode "
+    "WHERE device IS NOT excluded.device OR inode IS NOT excluded.inode"
+)
+
+
+def _history_stamp(stat: os.stat_result, kind: str) -> str:
+    if kind == "transcript":
+        return transcript_stamp(stat)
+    return f"{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_size}:{stat.st_ino}"
+
 
 class NativeClient:
     """One enrolled device profile; all local state is scoped to its Hub identity.
@@ -48,6 +64,10 @@ class NativeClient:
         self.root = Path(root)
         self.path = self.root / "state.sqlite"
         self.blocked: list[dict[str, Any]] = []
+        self._background = False
+        self.settling = 0
+        self._last_capture: dict[str, float] = {}
+        self._oversized: dict[Path, str] = {}
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         config_path = self.root / "config.json"
         self.config = json.loads(config_path.read_text()) if config_path.exists() else {}
@@ -197,8 +217,12 @@ class NativeClient:
         result = describe_scope(self.config, self.sources())
         with database(self.path) as db:
             result["paused_pending"] = sum(
-                json.loads(row["payload"])["kind"] not in result["enabled_kinds"]
-                for row in db.execute("SELECT payload FROM outbox")
+                count
+                for kind, count in db.execute(
+                    "SELECT json_extract(payload,'$.kind'),count(*) FROM outbox "
+                    "INDEXED BY outbox_dispatch GROUP BY 1"
+                )
+                if kind not in result["enabled_kinds"]
             )
         return result
 
@@ -333,7 +357,7 @@ class NativeClient:
                         db.execute("INSERT OR IGNORE INTO history_hashes VALUES(?)", (fingerprint,))
                     stat = p.stat()
                     db.execute(
-                        "INSERT OR REPLACE INTO file_identity VALUES(?,?,?,?)",
+                        _UPSERT_IDENTITY,
                         (sid, relative, stat.st_dev, stat.st_ino),
                     )
                     baseline.append(
@@ -442,12 +466,34 @@ class NativeClient:
                     ("", sid, rel),
                 )
 
+    def _read_candidate(
+        self, path: Path, kind: str, prefix: JsonlPrefix | None = None
+    ) -> tuple[str, str, str] | None:
+        if kind != "transcript":
+            return read_document(path, kind)
+        # Do not re-read the first 64 MiB on every worker tick. Reconsider
+        # the file when its identity or version changes, including truncation.
+        current = transcript_stamp(path.stat())
+        if self._oversized.get(path) == current:
+            raise ProjectionTooLarge("transcript text exceeds 64MiB limit: " + path.name)
+        self._oversized.pop(path, None)
+        try:
+            return read_document(path, kind, prefix=prefix) if prefix else read_document(path, kind)
+        except ProjectionTooLarge as exc:
+            if current == transcript_stamp(path.stat()):
+                self._oversized[path] = current
+            raise ProjectionTooLarge(f"{exc}: {path.name}") from exc
+
     def refresh_excluded_history(self) -> None:
         """Remember all observed excluded versions before scanning possible renamed/copied files.
 
         Refresh all excluded sources first so copy order cannot turn edited history
         into a new upload. Hashes of older excluded versions remain.
         """
+        with database(self.path) as lookup:
+            self._refresh_excluded_history(lookup)
+
+    def _refresh_excluded_history(self, lookup: sqlite3.Connection) -> None:
         quarantined = self.quarantined_sources()
         for source in self.sources():
             if not self.source_enabled(source["kind"]):
@@ -466,20 +512,19 @@ class NativeClient:
             for p in candidates:
                 rel = p.name if source["file_source"] else str(p.relative_to(root))
                 stat = p.stat()
-                with database(self.path) as db:
-                    denied = db.execute(
-                        "SELECT 1 FROM snapshots WHERE source=? AND path=? AND selected=0 UNION SELECT 1 FROM file_identity i JOIN snapshots s ON s.source=i.source AND s.path=i.path WHERE s.selected=0 AND i.device=? AND i.inode=? LIMIT 1",
-                        (source["id"], rel, stat.st_dev, stat.st_ino),
-                    ).fetchone()
-                    if not denied:
-                        continue
-                    key = "history-stat:" + source["id"] + ":" + rel
-                    stamp = f"{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_size}:{stat.st_ino}"
-                    previous = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+                denied = lookup.execute(
+                    "SELECT 1 FROM snapshots WHERE source=? AND path=? AND selected=0 UNION SELECT 1 FROM file_identity i JOIN snapshots s ON s.source=i.source AND s.path=i.path WHERE s.selected=0 AND i.device=? AND i.inode=? LIMIT 1",
+                    (source["id"], rel, stat.st_dev, stat.st_ino),
+                ).fetchone()
+                if not denied:
+                    continue
+                key = "history-stat:" + source["id"] + ":" + rel
+                stamp = _history_stamp(stat, source["kind"])
+                previous = lookup.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
                 if previous and previous["value"] == stamp:
                     continue
                 try:
-                    document = read_document(p, source["kind"])
+                    document = self._read_candidate(p, source["kind"])
                 except (OSError, ValueError, UnicodeError):
                     continue
                 if document:
@@ -497,10 +542,17 @@ class NativeClient:
         Unselected history stays excluded. Missing source mounts do not imply deletion;
         within available sources, disappeared owned parts become versioned tombstones.
         """
+        # One read connection per sweep. Materialize each lookup before doing
+        # file I/O. Writes keep their existing short, independent transactions.
+        with database(self.path) as lookup:
+            return self._scan_sources(lookup)
+
+    def _scan_sources(self, lookup: sqlite3.Connection) -> list[str]:
         from .runtime_sources import quarantine_changed_roots
 
         errors = quarantine_changed_roots(self)
         self.blocked = []
+        self.settling = 0
         # Files synced before the screen existed get one look, unchanged or not.
         with database(self.path) as db:
             screened_all = bool(
@@ -529,25 +581,28 @@ class NativeClient:
             for p in candidates:
                 rel = p.name if source["file_source"] else str(p.relative_to(root))
                 seen.add(rel)
-                with database(self.path) as db:
-                    row = db.execute(
-                        "SELECT * FROM snapshots WHERE source=? AND path=?", (source["id"], rel)
-                    ).fetchone()
+                row = lookup.execute(
+                    "SELECT * FROM snapshots WHERE source=? AND path=?", (source["id"], rel)
+                ).fetchone()
                 if row is not None and not row["selected"]:
                     stat = p.stat()
-                    stamp = f"{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_size}:{stat.st_ino}"
+                    history_stamp = _history_stamp(stat, source["kind"])
                     key = "history-stat:" + source["id"] + ":" + rel
-                    with database(self.path) as db:
-                        previous_stamp = db.execute(
-                            "SELECT value FROM meta WHERE key=?", (key,)
-                        ).fetchone()
-                        db.execute(
-                            "INSERT OR REPLACE INTO file_identity VALUES(?,?,?,?)",
-                            (source["id"], rel, stat.st_dev, stat.st_ino),
-                        )
-                    if not previous_stamp or previous_stamp["value"] != stamp:
+                    previous_stamp = lookup.execute(
+                        "SELECT value FROM meta WHERE key=?", (key,)
+                    ).fetchone()
+                    identity = lookup.execute(
+                        "SELECT device,inode FROM file_identity WHERE source=? AND path=?",
+                        (source["id"], rel),
+                    ).fetchone()
+                    if not identity or tuple(identity) != (stat.st_dev, stat.st_ino):
+                        with database(self.path) as db:
+                            db.execute(
+                                _UPSERT_IDENTITY, (source["id"], rel, stat.st_dev, stat.st_ino)
+                            )
+                    if not previous_stamp or previous_stamp["value"] != history_stamp:
                         try:
-                            excluded = read_document(p, source["kind"])
+                            excluded = self._read_candidate(p, source["kind"])
                         except (OSError, ValueError, UnicodeError):
                             excluded = None
                         if excluded:
@@ -559,15 +614,61 @@ class NativeClient:
                                     "UPDATE snapshots SET hash=? WHERE source=? AND path=?",
                                     (excluded[2], source["id"], rel),
                                 )
-                                db.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, stamp))
+                                db.execute(
+                                    "INSERT OR REPLACE INTO meta VALUES(?,?)", (key, history_stamp)
+                                )
                     continue
+                stamp = None
+                if source["kind"] == "transcript":
+                    try:
+                        current_stat = p.stat()
+                        stamp = transcript_stamp(current_stat)
+                    except OSError:
+                        errors.append("transcript changed during enumeration")
+                        continue
+                    if row and row["hash"] and screened_all:
+                        if lookup.execute(
+                            "SELECT 1 FROM transcript_scans WHERE base=? AND stamp=? AND hash=?",
+                            (row["asset"], stamp, row["hash"]),
+                        ).fetchone():
+                            continue
+                        if self._background and current_stat.st_size >= 1024 * 1024:
+                            # Drain the previous, verified projection first. A long
+                            # running chat must not rewrite its pending head forever.
+                            known = lookup.execute(
+                                "SELECT 1 FROM transcript_scans WHERE base=? AND hash=?",
+                                (row["asset"], row["hash"]),
+                            ).fetchone()
+                            if known:
+                                busy = lookup.execute(
+                                    "SELECT 1 FROM source_parts s JOIN outbox o ON o.asset=s.asset "
+                                    "LEFT JOIN outbox_rejections r ON r.asset=o.asset AND r.hash=o.hash "
+                                    "WHERE s.base=? AND r.asset IS NULL LIMIT 1",
+                                    (row["asset"],),
+                                ).fetchone()
+                                now = time.time()
+                                fresh = 0 <= now - current_stat.st_mtime < 90
+                                previous = self._last_capture.setdefault(row["asset"], now)
+                                if busy or (fresh and 0 <= now - previous < 600):
+                                    self.settling += 1
+                                    continue
+                prefix = None
+                if (
+                    stamp
+                    and row
+                    and current_stat.st_size >= 1024 * 1024
+                    and p.suffix.lower() == ".jsonl"
+                ):
+                    prefix = JsonlPrefix(self.path, row["asset"], row["hash"], current_stat.st_size)
                 try:
-                    doc = read_document(p, source["kind"])
+                    doc = self._read_candidate(p, source["kind"], prefix)
                 except (ValueError, OSError, UnicodeError) as exc:
                     errors.append(str(exc))
                     continue
                 if doc is None:
                     continue
+                if stamp and row:
+                    self._last_capture.pop(row["asset"], None)
                 body, encoding, h = doc
                 if row is not None and row["hash"] == "" and not row["unknown"]:
                     with database(self.path) as db:
@@ -601,7 +702,15 @@ class NativeClient:
                         errors.append("history review required: " + source["id"] + "/" + rel)
                         continue
                 unchanged = row is not None and row["hash"] == h
-                if unchanged and screened_all:
+                if unchanged and (screened_all or stamp):
+                    if stamp:
+                        with database(self.path) as db:
+                            db.execute(
+                                "INSERT OR REPLACE INTO transcript_scans VALUES(?,?,?)",
+                                (row["asset"], stamp, h),
+                            )
+                            if prefix:
+                                prefix.save(db, h)
                     continue
                 # A credential in a file must not leave this machine: nothing new
                 # goes out, and what is queued or already on the Hub is withdrawn.
@@ -639,7 +748,7 @@ class NativeClient:
                                 (source["id"], rel, h, 0, "asset_" + uuid.uuid4().hex, 0, 1),
                             )
                             db.execute(
-                                "INSERT OR REPLACE INTO file_identity VALUES(?,?,?,?)",
+                                _UPSERT_IDENTITY,
                                 (source["id"], rel, stat.st_dev, stat.st_ino),
                             )
                     if history:
@@ -700,6 +809,12 @@ class NativeClient:
                         (source["id"], rel),
                     ).fetchone()
                     upstream = json.loads(alias["refs"]) if alias else []
+                    if stamp:
+                        db.execute(
+                            "INSERT OR REPLACE INTO transcript_scans VALUES(?,?,?)", (aid, stamp, h)
+                        )
+                        if prefix:
+                            prefix.save(db, h)
                     enqueue_document(
                         db, source, rel, aid, doc, unknown, upstream, mtime=stat.st_mtime
                     )
@@ -729,25 +844,25 @@ class NativeClient:
                             if queued and not json.loads(queued["payload"]).get("deleted"):
                                 db.execute("DELETE FROM outbox WHERE asset=?", (part["asset"],))
                         continue
-                    for part in db.execute(
-                        "SELECT * FROM source_parts WHERE base=?", (row["asset"],)
-                    ).fetchall():
-                        queued = db.execute(
-                            "SELECT payload FROM outbox WHERE asset=?", (part["asset"],)
-                        ).fetchone()
-                        if (
-                            row["hash"] == "<deleted>"
-                            and json.loads(part["payload"]).get("deleted")
-                            and (not queued or json.loads(queued["payload"]).get("deleted"))
-                        ):
-                            continue
-                        # A stale live queue entry must not supersede a local
-                        # tombstone when replay merely advances its base revision.
+                    if row["hash"] == "<deleted>":
+                        # A stale queued live version can resurrect a deleted part.
+                        # Check both tables, but never materialize settled tombstones.
+                        parts = db.execute(
+                            "SELECT s.* FROM source_parts AS s LEFT JOIN outbox AS o ON o.asset=s.asset "
+                            "WHERE s.base=? AND (json_extract(s.payload,'$.deleted') IS NOT 1 "
+                            "OR (o.asset IS NOT NULL AND json_extract(o.payload,'$.deleted') IS NOT 1))",
+                            (row["asset"],),
+                        ).fetchall()
+                    else:
+                        parts = db.execute(
+                            "SELECT * FROM source_parts WHERE base=?", (row["asset"],)
+                        ).fetchall()
+                        db.execute(
+                            "UPDATE snapshots SET hash=? WHERE source=? AND path=?",
+                            ("<deleted>", source["id"], row["path"]),
+                        )
+                    for part in parts:
                         queue_delete(db, part)
-                    db.execute(
-                        "UPDATE snapshots SET hash=? WHERE source=? AND path=?",
-                        ("<deleted>", source["id"], row["path"]),
-                    )
         errors.extend(quarantine_changed_roots(self))
         if not screened_all:
             with database(self.path) as db:
@@ -840,7 +955,11 @@ class NativeClient:
 
             errors = process_source_observations(self)
             errors.extend(process_observations(self))
-            errors.extend(self.scan())  # Persist source changes before any network request.
+            self._background = max_uploads is not None
+            try:
+                errors.extend(self.scan())
+            finally:
+                self._background = False
             if progress:
                 progress("connect", 0, None)
             network_started = time.monotonic()
@@ -857,49 +976,34 @@ class NativeClient:
             # Ask once per pass; a transport without the probe is a current one.
             probe = getattr(self.transport, "capabilities", None)
             send_meta = True
+            support_reuse = False
             if probe is not None and not budget_exhausted():
                 try:
-                    send_meta = "recall-parity-v1" in probe()
+                    caps = probe()
+                    send_meta = "recall-parity-v1" in caps
+                    support_reuse = "transcript-reuse-v1" in caps and hasattr(
+                        self.transport, "reuse"
+                    )
                 except (OSError, ValueError, TimeoutError):
                     send_meta = False
             pushed = 0
             attempted = 0
             upload_deferred = False
-            with database(self.path) as db:
-                db.execute(
-                    "DELETE FROM outbox_rejections WHERE NOT EXISTS (SELECT 1 FROM outbox o "
-                    "WHERE o.asset=outbox_rejections.asset AND o.hash=outbox_rejections.hash)"
-                )
-                rejected = {
-                    r["asset"]: r["at"] for r in db.execute("SELECT * FROM outbox_rejections")
-                }
-                pending = [
-                    row
-                    for row in db.execute("SELECT * FROM outbox ORDER BY rowid")
-                    if self.source_enabled(json.loads(row["payload"])["kind"])
-                ]
-            # Preserve enqueue order within each class; current native memories
-            # must not sit behind thousands of historical transcript parts.
-            # Records the Hub refused go last, oldest refusal first.
-            pending.sort(
-                key=lambda row: (
-                    row["asset"] in rejected,
-                    rejected.get(row["asset"], 0.0),
-                    json.loads(row["payload"])["kind"] != "memory",
-                )
-            )
             quarantined = self.quarantined_sources()
+            with database(self.path) as db:
+                keys = queue_keys(db, enabled_kinds(self.config), quarantined, max_uploads)
             if progress:
-                progress("upload", 0, len(pending))
-            for row in pending:
+                progress("upload", 0, len(keys))
+            if max_uploads is not None and len(keys) > max_uploads:
+                upload_deferred = True
+                keys = keys[:max_uploads]
+            for row in page_rows(self.path, keys, max_uploads):
                 item = json.loads(row["payload"])
                 if not self.source_enabled(item["kind"]) or item["source_store"] in quarantined:
                     continue
                 # The pass budget may already be spent on a slow handshake; one
                 # attempt per pass still guarantees progress on a degraded link.
-                if (max_uploads is not None and attempted >= max_uploads) or (
-                    attempted and budget_exhausted()
-                ):
+                if attempted and budget_exhausted():
                     upload_deferred = True
                     break
                 attempted += 1
@@ -907,7 +1011,7 @@ class NativeClient:
                     item.pop("source_meta", None)
                 try:
                     try:
-                        saved = self.transport.put(item)
+                        saved = deliver_part(self.transport, self.path, item, support_reuse)
                     except ValueError as exc:
                         # One retry without the optional hints covers a Hub whose
                         # health endpoint is newer than its asset contract.
@@ -916,7 +1020,7 @@ class NativeClient:
                         if budget_exhausted():
                             raise  # Keep the record and report its failed first attempt.
                         item.pop("source_meta")
-                        saved = self.transport.put(item)
+                        saved = deliver_part(self.transport, self.path, item, support_reuse)
                         # Only a retry that succeeded proves the field itself was
                         # the problem; an asset rejected for its own reasons must
                         # not strip the hints from everything queued after it.
@@ -945,7 +1049,7 @@ class NativeClient:
                     db.execute("DELETE FROM outbox_rejections WHERE asset=?", (item["asset_id"],))
                 pushed += 1
                 if progress:
-                    progress("upload", pushed, len(pending))
+                    progress("upload", pushed, len(keys))
             errors.extend(self._report_recalls(deadline=deadline))
             # Upload acknowledgement can be lost after the Hub commits. Replaying
             # our changes repairs the base revision before the next idempotent retry.
@@ -976,6 +1080,10 @@ class NativeClient:
                             ).fetchone()
                             if (
                                 local_part
+                                # Metadata-only feeds include the old version even
+                                # after its body has been withdrawn. Never use it to
+                                # requeue an already acknowledged later withdrawal.
+                                and item["revision"] >= local_part["revision"]
                                 and json.loads(local_part["payload"]).get("deleted")
                                 and not item["deleted"]
                             ):
@@ -1075,6 +1183,7 @@ class NativeClient:
                         "request_timeout_seconds": getattr(self.transport, "timeout", None),
                     },
                     "pending": self.pending_count(),
+                    "settling_transcripts": self.settling,
                     "blocked": self.blocked[:50],
                     "paused_pending": self.source_scope()["paused_pending"],
                     "origin_review_count": len(self.origin_reviews()),

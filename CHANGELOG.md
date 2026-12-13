@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.8] — 2026-12-14
+
+### Changed
+
+- Selected transcripts now keep text and replace recognized inline images with
+  SHA-256 markers before indexing or upload. Original files are unchanged.
+  Images can span input blocks. The 64 MiB limit applies to the resulting text.
+  Oversized projections keep the last synced version until the file changes.
+  JSONL appends can reuse a verified prefix.
+- The sync worker reads bounded outbox pages and coalesces changes to busy
+  large sessions. On macOS the default profile reduces background work on
+  battery or when connected to an adapter reporting at most 20 W.
+- An upgraded Hub accepts references to unchanged transcript bodies owned by
+  the same authenticated device. Clients fall back to complete sanitized parts
+  on older Hubs. The first sync may reprocess selected transcripts and retire
+  obsolete parts. Keep the existing profile and let the queue drain.
+
+### Fixed
+
+- A delayed change feed no longer requeues an acknowledged withdrawal when
+  replaying an earlier live revision. Unconfirmed tails are reconciled if
+  their upload acknowledgement was lost.
+- Automatic recall no longer treats directory-tree entries or reference-path prefixes
+  as requests for the surrounding business notes. Hub admission, matched-section
+  selection and the client before injection share complete-identifier boundaries;
+  explicit full-path searches and genuine named entities remain available.
+- Literal matches without a computed relevance score display “未计算” rather than
+  a fabricated `0.00`. Clients also reject partial-name results from an older Hub.
+
 ## [1.5.6] — 2026-11-09
 
 ### Added
@@ -1560,7 +1589,8 @@ Initial v1 release. M1–M4 implementation milestones merged to `main`.
 - L3 RBAC interfaces reserved (`tenant_id` + `auth_context` fields).
 - STRATEGY.md with 14-competitor matrix (later expanded to 16 in v1.0.1).
 
-[Unreleased]: https://github.com/agent-memory-hub/agent-memory-hub/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/liuyang0508/Agent-Memory-Hub/compare/v1.5.8...HEAD
+[1.5.8]: https://github.com/liuyang0508/Agent-Memory-Hub/compare/v1.5.6...v1.5.8
 [1.1.0]: https://github.com/agent-memory-hub/agent-memory-hub/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/agent-memory-hub/agent-memory-hub/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/agent-memory-hub/agent-memory-hub/releases/tag/v1.0.0

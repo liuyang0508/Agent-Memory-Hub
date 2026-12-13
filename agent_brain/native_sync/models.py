@@ -55,6 +55,16 @@ class AssetInput(BaseModel):
         return value
 
 
+class TranscriptReference(AssetInput):
+    """Re-use only a confirmed part owned by the same authenticated device."""
+
+    kind: Literal["transcript"]
+    deleted: Literal[False] = False
+    body: Literal[""] = ""
+    index_text: None = None
+    reuse: str = Field(alias="_reuse", pattern=r"^[a-f0-9]{64}$")
+
+
 class EnrollInput(BaseModel):
     """One-use runtime pairing ticket plus a display-only device name."""
 

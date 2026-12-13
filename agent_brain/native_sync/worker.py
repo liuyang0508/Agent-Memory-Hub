@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 from .client import NativeClient
 from .common import atomic_json, runtime_argv
-from .transport import Transport
+from .transport import Transport, WarmTransport
 
 
 class SyncSettings(TypedDict):
@@ -48,10 +48,48 @@ def sync_settings(config: dict[str, Any]) -> SyncSettings:
     }
 
 
+def power_limited() -> bool:
+    """No location/serial is persisted. A weak power supply may still drain the battery."""
+    if sys.platform != "darwin":
+        return False
+    import plistlib
+    from xml.parsers.expat import ExpatError
+
+    try:
+        raw = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-a", "-r", "-c", "AppleSmartBattery", "-d", "1"],
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+        battery = plistlib.loads(raw)[0]
+        if battery.get("ExternalConnected") is False:
+            return True
+        watts = (battery.get("AdapterDetails") or {}).get("Watts")
+        return isinstance(watts, (float, int)) and 0 < watts <= 20
+    except (
+        OSError,
+        IndexError,
+        KeyError,
+        ValueError,
+        TypeError,
+        AttributeError,
+        ExpatError,
+        plistlib.InvalidFileException,
+        subprocess.SubprocessError,
+    ):
+        return False
+
+
 def background_client(state: Path, config: dict[str, Any], settings: SyncSettings) -> NativeClient:
+    # Keep the existing proxy route when configured. A single background
+    # worker serializes its requests; hooks keep their independent transport.
+    from urllib.request import getproxies
+    from urllib.parse import urlsplit
+
+    transport = Transport if getproxies().get(urlsplit(config["hub"]).scheme) else WarmTransport
     return NativeClient(
         state,
-        transport=Transport(
+        transport=transport(
             config["hub"], config["identity"]["token"], timeout=settings["request_timeout_seconds"]
         ),
     )
@@ -107,6 +145,9 @@ def work(state: Path, interval: float = 10, *, stop: threading.Event | None = No
             # subprocess. One line in worker.log says why (no paths, no token).
             print(f"resident recall service unavailable: {type(exc).__name__}", file=sys.stderr)
         next_run = 0.0
+        next_power_check = 0.0
+        saving = False
+        last_pass = None
         backoff = interval
         cooling_down = False
         # Self-update: a daily check a few minutes after start (never in a
@@ -123,8 +164,19 @@ def work(state: Path, interval: float = 10, *, stop: threading.Event | None = No
         restart = False
         try:
             while stop is None or not stop.is_set():
+                now = time.monotonic()
+                if now >= next_power_check:
+                    # Only the installed macOS profile, never a manual import.
+                    saving = (
+                        state == Path.home() / ".amh-native-sync"
+                        and not (state / "paused").exists()
+                        and power_limited()
+                    )
+                    next_power_check = now + 60
                 wake = state / "wake"
                 due = time.monotonic() >= next_run or (wake.exists() and not cooling_down)
+                if saving and last_pass is not None and now - last_pass < 60:
+                    due = False
                 if not (state / "paused").exists() and due:
                     wake.unlink(missing_ok=True)
                     try:
@@ -140,7 +192,9 @@ def work(state: Path, interval: float = 10, *, stop: threading.Event | None = No
                             if service is not None:
                                 service.configure(config)
                         c.sync(
-                            max_uploads=settings["max_uploads"],
+                            max_uploads=min(8, settings["max_uploads"])
+                            if saving
+                            else settings["max_uploads"],
                             pass_budget_seconds=settings["pass_budget_seconds"],
                         )
                         backoff = interval
@@ -172,7 +226,8 @@ def work(state: Path, interval: float = 10, *, stop: threading.Event | None = No
                     # Preserve the wake marker during cooldown; one catch-up pass will
                     # observe every file's latest state once the deadline has elapsed.
                     delay = random.uniform(backoff / 2, backoff) if cooling_down else interval
-                    next_run = time.monotonic() + delay
+                    last_pass = time.monotonic()
+                    next_run = last_pass + delay
                 if time.monotonic() >= next_catalog and not (state / "paused").exists():
                     next_catalog = time.monotonic() + CATALOG_REFRESH * random.uniform(0.9, 1.1)
                     try:

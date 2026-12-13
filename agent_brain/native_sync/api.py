@@ -29,6 +29,7 @@ from .models import (
     DreamLeaseInput,
     DreamRequestInput,
     AssetInput,
+    TranscriptReference,
     EnrollInput,
     FeishuRedeemInput,
     FeishuStartInput,
@@ -115,6 +116,7 @@ def create_app(hub: Hub) -> FastAPI:
             "org-research-v1",
             "admin-feishu-session-v1",
             "recall-parity-v1",
+            "transcript-reuse-v1",
             "insights-v1",
             "asking-context-v1",
             "recall-usage-feedback-v1",
@@ -426,6 +428,12 @@ def create_app(hub: Hub) -> FastAPI:
     @app.post("/native/v1/assets")
     def put(data: AssetInput, authorization: str | None = Header(default=None)) -> dict[str, Any]:
         return hub.put(bearer(authorization), data.model_dump())
+
+    @app.post("/native/v1/assets/reuse-transcript")
+    def reuse_transcript(
+        data: TranscriptReference, authorization: str | None = Header(default=None)
+    ) -> dict[str, Any]:
+        return hub.reuse_transcript(bearer(authorization), data.model_dump(by_alias=True))
 
     @app.post("/native/v1/dream/lease")
     def dream_lease(

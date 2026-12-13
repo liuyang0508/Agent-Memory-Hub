@@ -355,6 +355,16 @@ CREATE TABLE IF NOT EXISTS outbox(
     hash TEXT
 );
 
+CREATE INDEX IF NOT EXISTS parts_for_source ON source_parts(base);
+CREATE INDEX IF NOT EXISTS outbox_dispatch ON outbox(
+    json_extract(payload,'$.kind'),json_extract(payload,'$.source_store'),asset
+);
+CREATE TABLE IF NOT EXISTS transcript_prefix(
+    base TEXT PRIMARY KEY, hash TEXT NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS transcript_scans(
+    base TEXT PRIMARY KEY, stamp TEXT NOT NULL, hash TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS outbox_rejections(
     asset TEXT PRIMARY KEY,
     hash TEXT NOT NULL,
@@ -398,6 +408,7 @@ CREATE TABLE IF NOT EXISTS file_identity(
     inode INTEGER,
     PRIMARY KEY(source,path)
 );
+CREATE INDEX IF NOT EXISTS identity_inode ON file_identity(device,inode);
 
 CREATE TABLE IF NOT EXISTS aliases(
     source TEXT,

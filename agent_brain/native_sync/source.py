@@ -14,6 +14,7 @@ from .codex_store import is_store as is_codex_store, withheld as codex_withheld
 from .projection import strip_managed
 from .common import legacy_memory_command, wire_product
 from .facets import source_meta
+from .transcript import JsonlPrefix, check_size, compact, reference
 
 SECRET_NAMES = {
     "auth.json",
@@ -116,6 +117,14 @@ def redact(text: str) -> str:
     real machine's session records quote something shaped like a credential, so
     refusing those whole would lose the record for the sake of one line.
     """
+    # A quoted JSON key has a quote between the name and the colon.
+    # Keep its delimiters so the filtered JSONL still parses.
+    text = re.sub(
+        r'(?i)("(?:password|passwd|secret|api[_-]?key|(?:access[_-]?|refresh[_-]?)?token)"\s*:\s*")'
+        r'(?:[^"\\]|\\.)+(")',
+        r"\1[已隐去:明文口令]\2",
+        text,
+    )
     for pattern, label in REDACTIONS:
         text = pattern.sub("[已隐去:" + label + "]", text)
     return text
@@ -182,7 +191,9 @@ def indexable_history(text: str) -> str:
     return re.sub(r"amh-native-recall:[a-f0-9]{24}", lambda m: " " * len(m.group()), text)
 
 
-def read_document(path: Path, kind: str) -> tuple[str, str, str] | None:
+def read_document(
+    path: Path, kind: str, *, prefix: JsonlPrefix | None = None
+) -> tuple[str, str, str] | None:
     """Return sanitized (body, encoding, SHA-256 of decoded bytes), or None for excluded files.
 
     Read a stable inode/version; raise on oversized or changing files rather than
@@ -192,11 +203,21 @@ def read_document(path: Path, kind: str) -> tuple[str, str, str] | None:
     if forbidden_file(path) or path.is_symlink():
         return None
     before = path.stat()
-    if before.st_size > 64 * 1024 * 1024:
+    if kind != "transcript" and before.st_size > 64 * 1024 * 1024:
         raise ValueError("source exceeds 64MiB file limit: " + path.name)
-    raw = path.read_bytes()
+    previous = None
+    if kind == "transcript":
+        with path.open("rb") as stream:
+            if prefix is not None and before.st_size == prefix.size:
+                previous, raw = prefix.read(stream)
+            else:
+                raw = compact(stream)
+    else:
+        raw = path.read_bytes()
     after = path.stat()
-    if (before.st_mtime_ns, before.st_size, before.st_ino) != (
+    if (before.st_dev, before.st_ctime_ns, before.st_mtime_ns, before.st_size, before.st_ino) != (
+        after.st_dev,
+        after.st_ctime_ns,
         after.st_mtime_ns,
         after.st_size,
         after.st_ino,
@@ -309,8 +330,10 @@ def read_document(path: Path, kind: str) -> tuple[str, str, str] | None:
     if kind == "memory":
         text = strip_managed(text)
     if kind == "transcript":
-        text = redact(text)
+        text = (previous or "") + redact(text)
     raw = base64.b64decode(text) if encoding == "base64" else text.encode()
+    if kind == "transcript":
+        check_size(len(raw))
     return text, encoding, hashlib.sha256(raw).hexdigest()
 
 
@@ -417,15 +440,24 @@ def enqueue_document(
         if source["kind"] in ("memory", "rule") and encoding == "utf8"
         else source_meta("", mtime=mtime)
     )
-    chunks = [text[i : i + 8000] for i in range(0, len(text), 8000)] or [""]
-    existing = {
-        r["asset"]: r for r in db.execute("SELECT * FROM source_parts WHERE base=?", (base_id,))
-    }
-    active = set()
-    for n, chunk in enumerate(chunks):
+    transcript = source["kind"] == "transcript"
+    width = 64_000 if transcript else 8_000
+    count = max(1, (len(text) + width - 1) // width)
+    if count > 100_000:
+        raise ValueError("projected document exceeds Hub part count")
+    # Reuse known revisions (even a resurrected part needs its base revision).
+    # Settled tails beyond this version can number in the tens of thousands.
+    query = "SELECT asset,revision FROM source_parts WHERE base=?"
+    args: tuple[str, ...] = (base_id,)
+    if transcript:
+        query += " AND (asset<? OR json_extract(payload,'$.deleted') IS NOT 1)"
+        args = (base_id, f"{base_id}__p{count:06d}")
+    existing = {r["asset"]: r["revision"] for r in db.execute(query, args)}
+    for n in range(count):
+        start = n * width
+        chunk = text[start : start + width]
         aid = base_id + "__p" + str(n).zfill(6)
-        active.add(aid)
-        rev = existing[aid]["revision"] if aid in existing else 0
+        rev = existing.pop(aid, 0)
         item = dict(
             asset_id=aid,
             base_revision=rev,
@@ -436,7 +468,7 @@ def enqueue_document(
             path=rel,
             title=Path(rel).stem,
             body=chunk,
-            index_text=indexed[n * 8000 : (n + 1) * 8000] if indexed is not None else None,
+            index_text=indexed[start : start + width] if indexed is not None else None,
             upstream=upstream or [],
             producer_unknown=unknown,
             deleted=False,
@@ -444,31 +476,51 @@ def enqueue_document(
             document_id=base_id,
             document_hash=document_hash,
             part_index=n,
-            part_count=len(chunks),
+            part_count=count,
         )
         if meta:
             item["source_meta"] = meta
         payload = json.dumps(item, ensure_ascii=False)
+        queued = payload
+        if transcript and rev > 0:
+            old = json.loads(
+                db.execute("SELECT payload FROM source_parts WHERE asset=?", (aid,)).fetchone()[0]
+            )
+            if (
+                not old.get("deleted")
+                and old["body"] == chunk
+                and old.get("index_text") == item["index_text"]
+            ):
+                waiting = db.execute("SELECT payload FROM outbox WHERE asset=?", (aid,)).fetchone()
+                if not waiting or "_reuse" in json.loads(waiting[0]):
+                    queued = json.dumps(reference(item), ensure_ascii=False)
         db.execute(
             "INSERT OR REPLACE INTO source_parts VALUES(?,?,?,?)", (base_id, aid, payload, rev)
         )
         db.execute(
             "INSERT OR REPLACE INTO outbox VALUES(?,?,?)",
-            (aid, payload, hashlib.sha256(payload.encode()).hexdigest()),
+            (aid, queued, hashlib.sha256(queued.encode()).hexdigest()),
         )
-    for aid in set(existing) - active:
-        queue_delete(db, existing[aid])
+    for aid in existing:
+        part = db.execute("SELECT * FROM source_parts WHERE asset=?", (aid,)).fetchone()
+        queue_delete(db, part, collapse_unconfirmed=transcript)
 
 
-def queue_delete(db: sqlite3.Connection, row: Any) -> None:
+def queue_delete(db: sqlite3.Connection, row: Any, *, collapse_unconfirmed: bool = False) -> None:
     """Queue an owned part tombstone at its known base revision without deleting its identity."""
     item = json.loads(row["payload"])
     item.update(base_revision=row["revision"], deleted=True, body="")
     if item.get("index_text"):
         item["index_text"] = ""  # a copy of the text; a tombstone carries none
     payload = json.dumps(item, ensure_ascii=False)
-    db.execute(
-        "INSERT OR REPLACE INTO outbox VALUES(?,?,?)",
-        (row["asset"], payload, hashlib.sha256(payload.encode()).hexdigest()),
-    )
+    if collapse_unconfirmed and row["revision"] == 0:
+        # No acknowledged body. Retain the identity and tombstone locally:
+        # a later changes page will enqueue it if an ACK had been lost.
+        db.execute("DELETE FROM outbox WHERE asset=?", (row["asset"],))
+        db.execute("DELETE FROM outbox_rejections WHERE asset=?", (row["asset"],))
+    else:
+        db.execute(
+            "INSERT OR REPLACE INTO outbox VALUES(?,?,?)",
+            (row["asset"], payload, hashlib.sha256(payload.encode()).hexdigest()),
+        )
     db.execute("UPDATE source_parts SET payload=? WHERE asset=?", (payload, row["asset"]))
